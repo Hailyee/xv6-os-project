@@ -5,6 +5,7 @@
 #include "riscv.h"
 #include "defs.h"
 #include "fs.h"
+#include "spinlock.h" // 락 사용을 위해 추가
 
 /*
  * the kernel's page table.
@@ -14,6 +15,14 @@ pagetable_t kernel_pagetable;
 extern char etext[];  // kernel.ld sets this to end of kernel code.
 
 extern char trampoline[]; // trampoline.S
+
+// [PA4] 외부 함수 및 변수 선언
+extern struct page pages[];
+extern void lru_link(struct page*);
+extern void lru_unlink(struct page*);
+extern struct spinlock lru_lock;
+extern int swap_bitmap[];
+extern void swapread(uint64, int);
 
 // Make a direct-map page table for the kernel.
 pagetable_t
@@ -162,7 +171,22 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
       return -1;
     if(*pte & PTE_V)
       panic("mappages: remap");
-    *pte = PA2PTE(pa) | perm | PTE_V;
+    
+    // [PA4] PTE_A(Accessed) 비트 설정 (Clock 알고리즘용)
+    *pte = PA2PTE(pa) | perm | PTE_V | PTE_A;
+
+    // [PA4] 사용자 페이지라면 LRU 리스트에 추가
+    if(perm & PTE_U) {
+       struct page *pg = &pages[pa / PGSIZE];
+       pg->pagetable = pagetable;
+       pg->vaddr = (char*)a;
+       
+       // [수정] 락 추가
+       acquire(&lru_lock);
+       lru_link(pg);
+       release(&lru_lock);
+    }
+
     if(a == last)
       break;
     a += PGSIZE;
@@ -186,13 +210,30 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
   for(a = va; a < va + npages*PGSIZE; a += PGSIZE){
     if((pte = walk(pagetable, a, 0)) == 0)
       panic("uvmunmap: walk");
-    if((*pte & PTE_V) == 0)
-      panic("uvmunmap: not mapped");
+    
+    // [PA4] Valid하지 않은데 값이 있으면 스왑된 페이지
+    if((*pte & PTE_V) == 0){
+      if((*pte & ~0x3FF) != 0) { // 스왑 아웃된 상태
+         int swap_idx = (*pte) >> 10;
+         
+         // 스왑 비트맵 해제 (락 사용)
+         acquire(&lru_lock);
+         int word_idx = swap_idx / 32;
+         int bit_idx = swap_idx % 32;
+         swap_bitmap[word_idx] &= ~(1 << bit_idx);
+         release(&lru_lock);
+
+         *pte = 0; // PTE 초기화
+      }
+      continue;
+    }
+
     if(PTE_FLAGS(*pte) == PTE_V)
       panic("uvmunmap: not a leaf");
+    
     if(do_free){
       uint64 pa = PTE2PA(*pte);
-      kfree((void*)pa);
+      kfree((void*)pa); // kfree 내부에서 lru_unlink 호출됨
     }
     *pte = 0;
   }
@@ -320,13 +361,57 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
       panic("uvmcopy: pte should exist");
-    if((*pte & PTE_V) == 0)
-      panic("uvmcopy: page not present");
+    
+    // [PA4] 스왑 아웃된 페이지 처리 (Swap-in 후 복사)
+    if((*pte & PTE_V) == 0) {
+       if((*pte & ~0x3FF) != 0) { // 스왑된 페이지임
+       // 1. 부모 페이지를 먼저 메모리로 불러옴 (Swap-In)
+          int swap_idx = (*pte) >> 10;
+          
+          mem = kalloc(); 
+          if(mem == 0) goto err;
+          
+          // [수정] swap_idx 그대로 전달
+          swapread((uint64)mem, swap_idx);
+
+          // 스왑 비트맵 해제 (Lock)
+          acquire(&lru_lock);
+          int word_idx = swap_idx / 32;
+          int bit_idx = swap_idx % 32;
+          swap_bitmap[word_idx] &= ~(1 << bit_idx);
+          release(&lru_lock);
+
+          // 부모 PTE 복구
+          pa = (uint64)mem;
+          flags = PTE_FLAGS(*pte) | PTE_V; // Valid ON
+          flags &= ~PTE_A; // Accessed OFF
+          
+          *pte = PA2PTE(pa) | flags;
+          
+          // 부모 페이지 LRU 리스트에 등록
+          struct page *pg = &pages[pa / PGSIZE];
+          pg->pagetable = old;
+          pg->vaddr = (char*)i;
+          
+          // [수정] 락 추가
+          acquire(&lru_lock);
+          lru_link(pg);
+          release(&lru_lock);
+
+          // 2. 이후 아래 로직을 타고 자식에게도 복사됨
+       } else {
+          panic("uvmcopy: page not present");
+       }
+    }
+
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
+    
     if((mem = kalloc()) == 0)
       goto err;
+    
     memmove(mem, (char*)pa, PGSIZE);
+    
     if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
       kfree(mem);
       goto err;

@@ -16,6 +16,12 @@ void kernelvec();
 
 extern int devintr();
 
+// [PA4] 외부 함수 및 변수 선언 (Swap-In 용)
+extern struct page pages[];
+extern int swap_bitmap[];
+extern void swapread(uint64, int);
+extern void lru_link(struct page*);
+
 void
 trapinit(void)
 {
@@ -50,7 +56,9 @@ usertrap(void)
   // save user program counter.
   p->trapframe->epc = r_sepc();
   
-  if(r_scause() == 8){
+  uint64 scause = r_scause();
+
+  if(scause == 8){
     // system call
 
     if(killed(p))
@@ -67,7 +75,72 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
-  } else {
+  } 
+  // [PA4] Page Fault 처리 (Swap-In)
+  // scause 13: Load Page Fault (읽기 시도)
+  // scause 15: Store Page Fault (쓰기 시도)
+  else if(scause == 13 || scause == 15) {
+    uint64 va = PGROUNDDOWN(r_stval()); // 문제가 발생한 가상 주소
+    pte_t *pte;
+    
+    // 유효한 주소인지 확인 (MAXVA 넘으면 안 됨)
+    if(va >= MAXVA || (pte = walk(p->pagetable, va, 0)) == 0) {
+      setkilled(p); // 진짜 잘못된 접근이면 죽임
+    } else {
+      // PTE가 유효하지 않은데(PTE_V==0), 내용물이 있으면 -> 스왑된 페이지임!
+      if((*pte & PTE_V) == 0 && (*pte & ~0x3FF)) {
+        // 1. 새 물리 페이지 할당
+        char *mem = kalloc();
+        if(mem == 0) {
+          // 메모리가 진짜 없으면 프로세스 죽임
+          setkilled(p);
+        } else {
+// 2. 스왑 공간 위치 파악
+          int swap_idx = (*pte) >> 10;
+          
+          // 3. 디스크에서 읽어오기 (Swap-In)
+          // [수정] 복잡한 계산 없이 swap_idx 그대로 전달
+          swapread((uint64)mem, swap_idx);
+
+         // 4. 스왑 비트맵 해제 (락 추가!)
+          extern struct spinlock lru_lock; // 락 가져오기
+          acquire(&lru_lock);              // 잠그기
+          int word_idx = swap_idx / 32;
+          int bit_idx = swap_idx % 32;
+          swap_bitmap[word_idx] &= ~(1 << bit_idx);
+          release(&lru_lock);              // 풀기
+
+          // 5. PTE 업데이트 (Valid 켜기, 새 물리주소 매핑)
+          uint64 pa = (uint64)mem;
+          *pte = PA2PTE(pa) | PTE_FLAGS(*pte) | PTE_V;
+          *pte &= ~PTE_A; // 갓 불러왔으니 Accessed 비트는 0으로
+
+          // 6. LRU 리스트에 추가 & 페이지 정보 설정
+          struct page *pg = &pages[pa / PGSIZE];
+          pg->pagetable = p->pagetable;
+          // pg->vaddr = (char*)va;
+          // lru_link(pg);
+          
+          // // TLB 플러시
+          // sfence_vma();
+          // [수정 후] 락을 걸고 호출!
+          pg->vaddr = (char*)va;
+          
+          acquire(&lru_lock); // 락 잠그기
+          lru_link(pg);
+          release(&lru_lock); // 락 풀기
+          
+          sfence_vma();
+        }
+      } else {
+        // 스왑된 페이지도 아니면 진짜 Segfault
+        printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
+        printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
+        setkilled(p);
+      }
+    }
+  }
+  else {
     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
     printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
     setkilled(p);
@@ -215,4 +288,3 @@ devintr()
     return 0;
   }
 }
-
